@@ -14,27 +14,40 @@ type Node struct {
 	selfID   string
 	selfAddr string
 	conn     *net.UDPConn
+	tcpLn    net.Listener
 
 	mu      sync.RWMutex
 	members map[string]*Member
+	kv      map[string]KVEntry
+	lamport uint64
 
-	fanout   int
-	interval time.Duration
-
-	probeInterval  time.Duration
-	ackTimeout     time.Duration
-	indirectChecks int
-	suspectTimeout time.Duration
+	fanout              int
+	interval            time.Duration
+	probeInterval       time.Duration
+	ackTimeout          time.Duration
+	indirectChecks      int
+	suspectTimeout      time.Duration
+	antiEntropyInterval time.Duration
 
 	seqNo         atomic.Uint64
 	ackMu         sync.Mutex
 	ackChans      map[uint64]chan struct{}
 	suspectTimers map[string]*time.Timer
 
-	stopCh chan struct{}
+	memberQueue *BoardcastQueue[Member]
+	kvQueue     *BoardcastQueue[KVEntry]
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
 }
 
 func NewNode(id, addr string) (*Node, error) {
+	tcpLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	actualAddr := tcpLn.Addr().String()
+
 	udpAddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -46,25 +59,29 @@ func NewNode(id, addr string) (*Node, error) {
 
 	self := &Member{
 		ID:          id,
-		Addr:        conn.LocalAddr().String(),
+		Addr:        actualAddr,
 		State:       StateAlive,
 		Incarnation: 1,
 	}
 
 	return &Node{
-		selfID:         id,
-		selfAddr:       addr,
-		conn:           conn,
-		members:        map[string]*Member{id: self},
-		fanout:         2,
-		interval:       2 * time.Second,
-		probeInterval:  4 * time.Second,
-		ackTimeout:     1 * time.Second,
-		indirectChecks: 2,
-		suspectTimeout: 5 * time.Second,
-		ackChans:       make(map[uint64]chan struct{}),
-		suspectTimers:  make(map[string]*time.Timer),
-		stopCh:         make(chan struct{}),
+		selfID:              id,
+		selfAddr:            addr,
+		conn:                conn,
+		members:             map[string]*Member{id: self},
+		kv:                  make(map[string]KVEntry),
+		fanout:              2,
+		interval:            2 * time.Second,
+		probeInterval:       4 * time.Second,
+		ackTimeout:          1 * time.Second,
+		indirectChecks:      2,
+		suspectTimeout:      5 * time.Second,
+		antiEntropyInterval: 30 * time.Second,
+		ackChans:            make(map[uint64]chan struct{}),
+		suspectTimers:       make(map[string]*time.Timer),
+		memberQueue:         NewBroadcastQueue[Member](3),
+		kvQueue:             NewBroadcastQueue[KVEntry](3),
+		stopCh:              make(chan struct{}),
 	}, nil
 }
 

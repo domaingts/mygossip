@@ -38,11 +38,12 @@ const (
 )
 
 type Message struct {
-	Type       MsgType  `json:"type"`
-	SeqNo      uint64   `json:"seq_no,omitempty"`
-	FromID     string   `json:"from_id"`
-	FromAddr   string   `json:"from_addr,omitempty"`
-	TargetID   string   `json:"target_id,omitempty"`
-	TargetAddr string   `json:"target_addr,omitempty"`
-	Members    []Member `json:"members,omitempty"`
+	Type       MsgType   `json:"type"`
+	SeqNo      uint64    `json:"seq_no,omitempty"`
+	FromID     string    `json:"from_id"`
+	FromAddr   string    `json:"from_addr,omitempty"`
+	TargetID   string    `json:"target_id,omitempty"`
+	TargetAddr string    `json:"target_addr,omitempty"`
+	Members    []Member  `json:"members,omitempty"`
+	KVs        []KVEntry `json:"kvs,omitempty"`
 }
