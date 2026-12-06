@@ -28,6 +28,8 @@ type Node struct {
 	indirectChecks      int
 	suspectTimeout      time.Duration
 	antiEntropyInterval time.Duration
+	tombstoneSyncTTL    time.Duration
+	tombstoneReapTTL    time.Duration
 
 	seqNo         atomic.Uint64
 	ackMu         sync.Mutex
@@ -64,6 +66,8 @@ func NewNode(id, addr string) (*Node, error) {
 		Incarnation: 1,
 	}
 
+	antiEntropy := 30 * time.Second
+
 	return &Node{
 		selfID:              id,
 		selfAddr:            addr,
@@ -77,23 +81,29 @@ func NewNode(id, addr string) (*Node, error) {
 		indirectChecks:      2,
 		suspectTimeout:      5 * time.Second,
 		antiEntropyInterval: 30 * time.Second,
+		tombstoneSyncTTL:    2 * time.Minute,
+		tombstoneReapTTL:    5 * time.Minute,
 		ackChans:            make(map[uint64]chan struct{}),
 		suspectTimers:       make(map[string]*time.Timer),
-		memberQueue:         NewBroadcastQueue[Member](3),
-		kvQueue:             NewBroadcastQueue[KVEntry](3),
+		memberQueue:         NewBroadcastQueue[Member](3, antiEntropy),
+		kvQueue:             NewBroadcastQueue[KVEntry](3, antiEntropy),
 		stopCh:              make(chan struct{}),
 	}, nil
 }
 
 func (n *Node) Start() {
 	go n.listenLoop()
+	go n.tcpAcceptLoop()
 	go n.gossipLoop()
 	go n.probeLoop()
+	go n.antiEntropyLoop()
+	go n.readLoop()
 }
 
 func (n *Node) Stop() {
 	close(n.stopCh)
 	_ = n.conn.Close()
+	_ = n.tcpLn.Close()
 
 	n.mu.Lock()
 	for id, t := range n.suspectTimers {
@@ -116,16 +126,19 @@ func (n *Node) send(addr string, msg Message) error {
 	return err
 }
 
-func (n *Node) merge(incoming []Member) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+func (n *Node) merge(incoming []Member, fromID string) {
+	var selfRefute *Member
+	var changed []Member
 
+	n.mu.Lock()
 	for _, m := range incoming {
 		if m.ID == n.selfID {
 			self := n.members[n.selfID]
 			if m.State != StateAlive && m.Incarnation >= self.Incarnation {
 				self.Incarnation = m.Incarnation + 1
 				self.State = StateAlive
+				cp := *self
+				selfRefute = &cp
 				log.Printf("[%s] self alive -> inc=%d", n.selfID, self.Incarnation)
 			}
 			continue
@@ -138,6 +151,7 @@ func (n *Node) merge(incoming []Member) {
 			if copyM.State == StateSuspect {
 				n.startSuspectTimerLocked(copyM.ID, copyM.Incarnation)
 			}
+			changed = append(changed, copyM)
 			log.Printf("[%s] found new node: %s (%s) state=%s", n.selfID, m.ID, m.Addr, m.State)
 			continue
 		}
@@ -152,8 +166,17 @@ func (n *Node) merge(incoming []Member) {
 			if local.State == StateSuspect {
 				n.startSuspectTimerLocked(local.ID, local.Incarnation)
 			}
+			changed = append(changed, *local)
 			log.Printf("[%s] update the node %s: state=%s inc=%d", n.selfID, m.ID, m.State, m.Incarnation)
 		}
+	}
+	n.mu.Unlock()
+
+	if selfRefute != nil {
+		n.memberQueue.Enqueue(selfRefute.ID, *selfRefute, "")
+	}
+	for _, c := range changed {
+		n.memberQueue.Enqueue(c.ID, c, fromID)
 	}
 }
 
@@ -175,14 +198,24 @@ func (n *Node) listenLoop() {
 			continue
 		}
 
+		if len(msg.Members) > 0 {
+			n.merge(msg.Members, msg.FromID)
+		}
+		if len(msg.KVs) > 0 {
+			n.mergeKV(msg.KVs, msg.FromID)
+		}
+
 		switch msg.Type {
 		case MsgGossip:
-			n.merge(msg.Members)
+			n.merge(msg.Members, msg.FromID)
 		case MsgPing:
+			members, kvs := n.popPiggyback(400, 400, msg.FromID)
 			_ = n.send(msg.FromAddr, Message{
-				Type:   MsgAck,
-				SeqNo:  msg.SeqNo,
-				FromID: n.selfID,
+				Type:    MsgAck,
+				SeqNo:   msg.SeqNo,
+				FromID:  n.selfID,
+				Members: members,
+				KVs:     kvs,
 			})
 		case MsgAck:
 			n.notifyAck(msg.SeqNo)
@@ -206,12 +239,16 @@ func (n *Node) gossipLoop() {
 	}
 }
 
+func (n *Node) popPiggyback(memberBudget, kvBudget int, targetID string) ([]Member, []KVEntry) {
+	cnt := n.memberCount()
+	return n.memberQueue.PopBatch(cnt, memberBudget, targetID),
+		n.kvQueue.PopBatch(cnt, kvBudget, targetID)
+}
+
 func (n *Node) gossipOnce() {
 	n.mu.RLock()
-	snapshot := make([]Member, 0, len(n.members))
 	peers := make([]Member, 0, len(n.members))
 	for _, m := range n.members {
-		snapshot = append(snapshot, *m)
 		if m.ID != n.selfID && m.State != StateDead {
 			peers = append(peers, *m)
 		}
@@ -226,26 +263,23 @@ func (n *Node) gossipOnce() {
 		peers[i], peers[j] = peers[j], peers[i]
 	})
 	limit := min(n.fanout, len(peers))
-	msg := Message{
-		Type:    MsgGossip,
-		FromID:  n.selfID,
-		Members: snapshot,
-	}
+
 	for _, peer := range peers[:limit] {
-		_ = n.send(peer.Addr, msg)
+		members, kvs := n.popPiggyback(600, 600, peer.ID)
+		if len(members) == 0 && len(kvs) == 0 {
+			continue
+		}
+		_ = n.send(peer.Addr, Message{
+			Type:    MsgGossip,
+			FromID:  n.selfID,
+			Members: members,
+			KVs:     kvs,
+		})
 	}
 }
 
 func (n *Node) Join(seedAddr string) error {
-	n.mu.RLock()
-	self := *n.members[n.selfID]
-	n.mu.RUnlock()
-
-	return n.send(seedAddr, Message{
-		Type:    MsgGossip,
-		FromID:  n.selfID,
-		Members: []Member{self},
-	})
+	return n.pushPull(seedAddr)
 }
 
 func (n *Node) Members() []Member {
@@ -322,11 +356,14 @@ func (n *Node) probeOnce() {
 	ackCh := n.registerAck(seq)
 	defer n.unregisterAck(seq)
 
+	members, kvs := n.popPiggyback(400, 400, target.ID)
 	_ = n.send(target.Addr, Message{
 		Type:     MsgPing,
 		SeqNo:    seq,
 		FromID:   n.selfID,
 		FromAddr: n.selfAddr,
+		Members:  members,
+		KVs:      kvs,
 	})
 
 	select {
@@ -387,34 +424,47 @@ func (n *Node) handlePingReq(msg Message) {
 }
 
 func (n *Node) markSuspect(target Member) {
+	var updated Member
+	var changed bool
+
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
 	local, ok := n.members[target.ID]
-	if !ok || local.State != StateAlive || local.Incarnation != target.Incarnation {
-		return
+	if ok && local.State == StateAlive && local.Incarnation == target.Incarnation {
+		local.State = StateSuspect
+		n.startSuspectTimerLocked(local.ID, local.Incarnation)
+		updated = *local
+		changed = true
+		log.Printf("[%s] probe failed, mark it as suspect: %s (inc=%d)", n.selfID, local.ID, local.Incarnation)
 	}
+	n.mu.Unlock()
 
-	local.State = StateSuspect
-	log.Printf("[%s] probe failed, mark it as suspect: %s (inc=%d)", n.selfID, local.ID, local.Incarnation)
-	n.startSuspectTimerLocked(local.ID, local.Incarnation)
+	if changed {
+		n.memberQueue.Enqueue(updated.ID, updated, "")
+	}
 }
 
 func (n *Node) startSuspectTimerLocked(id string, inc uint64) {
 	var timer *time.Timer
 	timer = time.AfterFunc(n.suspectTimeout, func() {
+		var dead Member
+		var changed bool
 		n.mu.Lock()
-		defer n.mu.Unlock()
 
-		if n.suspectTimers[id] != timer {
-			return
+		if n.suspectTimers[id] == timer {
+			delete(n.suspectTimers, id)
+			if m, ok := n.members[id]; ok && m.State == StateSuspect && m.Incarnation == inc {
+				m.State = StateDead
+				dead = *m
+				changed = true
+				log.Printf("[%s] Suspect timeout, change it to Dead: %s (inc=%d)", n.selfID, id, inc)
+			}
 		}
-		delete(n.suspectTimers, id)
+		n.mu.Unlock()
 
-		if m, ok := n.members[id]; ok && m.State == StateSuspect && m.Incarnation == inc {
-			m.State = StateDead
-			log.Printf("[%s] Suspect timeout, change it to Dead: %s (inc=%d)", n.selfID, id, inc)
+		if changed {
+			n.memberQueue.Enqueue(dead.ID, dead, "")
 		}
+
 	})
 	n.suspectTimers[id] = timer
 }
@@ -423,5 +473,31 @@ func (n *Node) clearSuspectTimerLocked(id string) {
 	if t, ok := n.suspectTimers[id]; ok {
 		t.Stop()
 		delete(n.suspectTimers, id)
+	}
+}
+
+func (n *Node) readLoop() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			n.readExpired()
+		case <-n.stopCh:
+			return
+		}
+	}
+}
+
+func (n *Node) readExpired() {
+	now := time.Now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	for k, e := range n.kv {
+		if e.Deleted && now.Sub(e.updatedAt) > n.tombstoneReapTTL {
+			delete(n.kv, k)
+		}
 	}
 }

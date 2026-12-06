@@ -1,11 +1,14 @@
 package gossip
 
+import "time"
+
 type KVEntry struct {
-	Key     string `json:"key"`
-	Value   string `json:"value"`
-	Version uint64 `json:"version"`
-	NodeID  string `json:"node_id"`
-	Deleted bool   `json:"deleted"`
+	Key       string    `json:"key"`
+	Value     string    `json:"value"`
+	Version   uint64    `json:"version"`
+	NodeID    string    `json:"node_id"`
+	Deleted   bool      `json:"deleted"`
+	updatedAt time.Time `json:"-"`
 }
 
 func (n *Node) Set(key, value string) {
@@ -20,7 +23,7 @@ func (n *Node) Set(key, value string) {
 	n.kv[key] = entry
 	n.mu.Unlock()
 
-	n.kvQueue.Enqueue(key, entry)
+	n.kvQueue.Enqueue(key, entry, "")
 }
 
 func (n *Node) Delete(key string) {
@@ -35,7 +38,7 @@ func (n *Node) Delete(key string) {
 	n.kv[key] = entry
 	n.mu.Unlock()
 
-	n.kvQueue.Enqueue(key, entry)
+	n.kvQueue.Enqueue(key, entry, "")
 }
 
 func (n *Node) Get(key string) (string, bool) {
@@ -48,7 +51,20 @@ func (n *Node) Get(key string) (string, bool) {
 	return e.Value, true
 }
 
-func (n *Node) mergeKV(incoming []KVEntry) {
+func (n *Node) AllKV() map[string]string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	res := make(map[string]string, len(n.kv))
+	for k, e := range n.kv {
+		if !e.Deleted {
+			res[k] = e.Value
+		}
+	}
+	return res
+}
+
+func (n *Node) mergeKV(incoming []KVEntry, fromID string) {
 	var updated []KVEntry
 
 	n.mu.Lock()
@@ -66,6 +82,6 @@ func (n *Node) mergeKV(incoming []KVEntry) {
 	n.mu.Unlock()
 
 	for _, e := range updated {
-		n.kvQueue.Enqueue(e.Key, e)
+		n.kvQueue.Enqueue(e.Key, e, fromID)
 	}
 }

@@ -36,8 +36,8 @@ func (n *Node) handleSyncConn(conn net.Conn) {
 	if err := json.UnmarshalDecode(jsontext.NewDecoder(conn), &remote); err != nil {
 		return
 	}
-	n.merge(remote.Members)
-	n.mergeKV(remote.KVs)
+	n.merge(remote.Members, "")
+	n.mergeKV(remote.KVs, "")
 
 	_ = json.MarshalEncode(jsontext.NewEncoder(conn), n.fullSnapshot())
 }
@@ -57,8 +57,8 @@ func (n *Node) pushPull(addr string) error {
 	if err := json.UnmarshalDecode(jsontext.NewDecoder(conn), &remote); err != nil {
 		return err
 	}
-	n.merge(remote.Members)
-	n.mergeKV(remote.KVs)
+	n.merge(remote.Members, "")
+	n.mergeKV(remote.KVs, "")
 	return nil
 }
 
@@ -79,6 +79,7 @@ func (n *Node) antiEntropyLoop() {
 }
 
 func (n *Node) fullSnapshot() SyncPayload {
+	now := time.Now()
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 
@@ -88,6 +89,9 @@ func (n *Node) fullSnapshot() SyncPayload {
 	}
 	kvs := make([]KVEntry, 0, len(n.kv))
 	for _, e := range n.kv {
+		if e.Deleted && now.Sub(e.updatedAt) > n.tombstoneSyncTTL {
+			continue
+		}
 		kvs = append(kvs, e)
 	}
 	return SyncPayload{Members: members, KVs: kvs}
