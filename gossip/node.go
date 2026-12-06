@@ -46,16 +46,18 @@ type Node struct {
 func NewNode(id, addr string) (*Node, error) {
 	tcpLn, err := net.Listen("tcp", addr)
 	if err != nil {
+		_ = tcpLn.Close()
 		return nil, err
 	}
 	actualAddr := tcpLn.Addr().String()
 
-	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	udpAddr, err := net.ResolveUDPAddr("udp", actualAddr)
 	if err != nil {
 		return nil, err
 	}
 	conn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
@@ -70,8 +72,9 @@ func NewNode(id, addr string) (*Node, error) {
 
 	return &Node{
 		selfID:              id,
-		selfAddr:            addr,
+		selfAddr:            actualAddr,
 		conn:                conn,
+		tcpLn:               tcpLn,
 		members:             map[string]*Member{id: self},
 		kv:                  make(map[string]KVEntry),
 		fanout:              2,
@@ -91,6 +94,10 @@ func NewNode(id, addr string) (*Node, error) {
 	}, nil
 }
 
+func (n *Node) Addr() string {
+	return n.selfAddr
+}
+
 func (n *Node) Start() {
 	go n.listenLoop()
 	go n.tcpAcceptLoop()
@@ -101,16 +108,18 @@ func (n *Node) Start() {
 }
 
 func (n *Node) Stop() {
-	close(n.stopCh)
-	_ = n.conn.Close()
-	_ = n.tcpLn.Close()
+	n.stopOnce.Do(func() {
+		close(n.stopCh)
+		_ = n.conn.Close()
+		_ = n.tcpLn.Close()
 
-	n.mu.Lock()
-	for id, t := range n.suspectTimers {
-		t.Stop()
-		delete(n.suspectTimers, id)
-	}
-	n.mu.Unlock()
+		n.mu.Lock()
+		for id, t := range n.suspectTimers {
+			t.Stop()
+			delete(n.suspectTimers, id)
+		}
+		n.mu.Unlock()
+	})
 }
 
 func (n *Node) send(addr string, msg Message) error {
@@ -477,7 +486,8 @@ func (n *Node) clearSuspectTimerLocked(id string) {
 }
 
 func (n *Node) readLoop() {
-	ticker := time.NewTicker(time.Minute)
+	interval := max(n.tombstoneReapTTL/5, time.Second)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
