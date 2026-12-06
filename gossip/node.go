@@ -6,19 +6,32 @@ import (
 	"math/rand"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type Node struct {
-	selfID string
-	conn   *net.UDPConn
+	selfID   string
+	selfAddr string
+	conn     *net.UDPConn
 
 	mu      sync.RWMutex
 	members map[string]*Member
 
 	fanout   int
 	interval time.Duration
-	stopCh   chan struct{}
+
+	probeInterval  time.Duration
+	ackTimeout     time.Duration
+	indirectChecks int
+	suspectTimeout time.Duration
+
+	seqNo         atomic.Uint64
+	ackMu         sync.Mutex
+	ackChans      map[uint64]chan struct{}
+	suspectTimers map[string]*time.Timer
+
+	stopCh chan struct{}
 }
 
 func NewNode(id, addr string) (*Node, error) {
@@ -39,23 +52,38 @@ func NewNode(id, addr string) (*Node, error) {
 	}
 
 	return &Node{
-		selfID:   id,
-		conn:     conn,
-		members:  map[string]*Member{id: self},
-		fanout:   2,
-		interval: 1 * time.Second,
-		stopCh:   make(chan struct{}),
+		selfID:         id,
+		selfAddr:       addr,
+		conn:           conn,
+		members:        map[string]*Member{id: self},
+		fanout:         2,
+		interval:       2 * time.Second,
+		probeInterval:  4 * time.Second,
+		ackTimeout:     1 * time.Second,
+		indirectChecks: 2,
+		suspectTimeout: 5 * time.Second,
+		ackChans:       make(map[uint64]chan struct{}),
+		suspectTimers:  make(map[string]*time.Timer),
+		stopCh:         make(chan struct{}),
 	}, nil
 }
 
 func (n *Node) Start() {
 	go n.listenLoop()
 	go n.gossipLoop()
+	go n.probeLoop()
 }
 
 func (n *Node) Stop() {
 	close(n.stopCh)
 	_ = n.conn.Close()
+
+	n.mu.Lock()
+	for id, t := range n.suspectTimers {
+		t.Stop()
+		delete(n.suspectTimers, id)
+	}
+	n.mu.Unlock()
 }
 
 func (n *Node) send(addr string, msg Message) error {
@@ -63,7 +91,7 @@ func (n *Node) send(addr string, msg Message) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(msg, json.RejectUnknownMembers(true))
+	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}
@@ -90,6 +118,9 @@ func (n *Node) merge(incoming []Member) {
 		if !exists {
 			copyM := m
 			n.members[m.ID] = &copyM
+			if copyM.State == StateSuspect {
+				n.startSuspectTimerLocked(copyM.ID, copyM.Incarnation)
+			}
 			log.Printf("[%s] found new node: %s (%s) state=%s", n.selfID, m.ID, m.Addr, m.State)
 			continue
 		}
@@ -99,6 +130,11 @@ func (n *Node) merge(incoming []Member) {
 			local.Addr = m.Addr
 			local.State = m.State
 			local.Incarnation = m.Incarnation
+
+			n.clearSuspectTimerLocked(local.ID)
+			if local.State == StateSuspect {
+				n.startSuspectTimerLocked(local.ID, local.Incarnation)
+			}
 			log.Printf("[%s] update the node %s: state=%s inc=%d", n.selfID, m.ID, m.State, m.Incarnation)
 		}
 	}
@@ -121,8 +157,20 @@ func (n *Node) listenLoop() {
 		if err := json.Unmarshal(buf[:num], &msg, json.RejectUnknownMembers(true)); err != nil {
 			continue
 		}
-		if msg.Type == MsgGossip {
+
+		switch msg.Type {
+		case MsgGossip:
 			n.merge(msg.Members)
+		case MsgPing:
+			_ = n.send(msg.FromAddr, Message{
+				Type:   MsgAck,
+				SeqNo:  msg.SeqNo,
+				FromID: n.selfID,
+			})
+		case MsgAck:
+			n.notifyAck(msg.SeqNo)
+		case MsgPingReq:
+			go n.handlePingReq(msg)
 		}
 	}
 }
@@ -191,4 +239,172 @@ func (n *Node) Members() []Member {
 		res = append(res, *m)
 	}
 	return res
+}
+
+func (n *Node) registerAck(seq uint64) chan struct{} {
+	ch := make(chan struct{}, 1)
+	n.ackMu.Lock()
+	n.ackChans[seq] = ch
+	n.ackMu.Unlock()
+	return ch
+}
+
+func (n *Node) unregisterAck(seq uint64) {
+	n.ackMu.Lock()
+	delete(n.ackChans, seq)
+	n.ackMu.Unlock()
+}
+
+func (n *Node) notifyAck(seq uint64) {
+	n.ackMu.Lock()
+	ch, ok := n.ackChans[seq]
+	n.ackMu.Unlock()
+	if ok {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (n *Node) probeLoop() {
+	ticker := time.NewTicker(n.probeInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			n.probeOnce()
+		case <-n.stopCh:
+			return
+		}
+	}
+}
+
+func (n *Node) probeOnce() {
+	n.mu.RLock()
+	candiates := make([]Member, 0, len(n.members))
+	for _, m := range n.members {
+		if m.ID != n.selfID && m.State != StateDead {
+			candiates = append(candiates, *m)
+		}
+	}
+	n.mu.RUnlock()
+
+	if len(candiates) == 0 {
+		return
+	}
+
+	rand.Shuffle(len(candiates), func(i, j int) {
+		candiates[i], candiates[j] = candiates[j], candiates[i]
+	})
+	target := candiates[0]
+	proxies := candiates[1:]
+
+	seq := n.seqNo.Add(1)
+	ackCh := n.registerAck(seq)
+	defer n.unregisterAck(seq)
+
+	_ = n.send(target.Addr, Message{
+		Type:     MsgPing,
+		SeqNo:    seq,
+		FromID:   n.selfID,
+		FromAddr: n.selfAddr,
+	})
+
+	select {
+	case <-ackCh:
+		return
+	case <-n.stopCh:
+		return
+	case <-time.After(n.ackTimeout):
+	}
+
+	if len(proxies) > 0 {
+		k := min(n.indirectChecks, len(proxies))
+		for _, proxy := range proxies[:k] {
+			_ = n.send(proxy.Addr, Message{
+				Type:       MsgPingReq,
+				SeqNo:      seq,
+				FromID:     n.selfID,
+				FromAddr:   n.selfAddr,
+				TargetID:   target.ID,
+				TargetAddr: target.Addr,
+			})
+		}
+
+		select {
+		case <-ackCh:
+			return
+		case <-n.stopCh:
+			return
+		case <-time.After(n.ackTimeout):
+		}
+	}
+
+	n.markSuspect(target)
+}
+
+func (n *Node) handlePingReq(msg Message) {
+	proxySeq := n.seqNo.Add(1)
+	ackCh := n.registerAck(proxySeq)
+	defer n.unregisterAck(proxySeq)
+
+	_ = n.send(msg.TargetAddr, Message{
+		Type:     MsgPing,
+		SeqNo:    proxySeq,
+		FromID:   n.selfID,
+		FromAddr: n.selfAddr,
+	})
+
+	select {
+	case <-ackCh:
+		_ = n.send(msg.FromAddr, Message{
+			Type:   MsgAck,
+			SeqNo:  msg.SeqNo,
+			FromID: n.selfID,
+		})
+	case <-n.stopCh:
+	case <-time.After(n.ackTimeout):
+	}
+}
+
+func (n *Node) markSuspect(target Member) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	local, ok := n.members[target.ID]
+	if !ok || local.State != StateAlive || local.Incarnation != target.Incarnation {
+		return
+	}
+
+	local.State = StateSuspect
+	log.Printf("[%s] probe failed, mark it as suspect: %s (inc=%d)", n.selfID, local.ID, local.Incarnation)
+	n.startSuspectTimerLocked(local.ID, local.Incarnation)
+}
+
+func (n *Node) startSuspectTimerLocked(id string, inc uint64) {
+	var timer *time.Timer
+	timer = time.AfterFunc(n.suspectTimeout, func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+
+		if n.suspectTimers[id] != timer {
+			return
+		}
+		delete(n.suspectTimers, id)
+
+		if m, ok := n.members[id]; ok && m.State == StateSuspect && m.Incarnation == inc {
+			m.State = StateDead
+			log.Printf("[%s] Suspect timeout, change it to Dead: %s (inc=%d)", n.selfID, id, inc)
+		}
+	})
+	n.suspectTimers[id] = timer
+}
+
+func (n *Node) clearSuspectTimerLocked(id string) {
+	if t, ok := n.suspectTimers[id]; ok {
+		t.Stop()
+		delete(n.suspectTimers, id)
+	}
 }
